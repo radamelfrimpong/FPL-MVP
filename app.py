@@ -27,11 +27,26 @@ def load_data():
     df["selected_pct"] = pd.to_numeric(df["selected_by_percent"], errors="coerce")
     numeric = ["total_points","minutes","goals_scored","assists","clean_sheets","bonus","bps",
                "expected_goals","expected_assists","expected_goal_involvements","influence","creativity",
-               "threat","ict_index","points_per_game","form","starts","yellow_cards","red_cards"]
+               "saves","threat","ict_index","points_per_game","form","starts","yellow_cards","red_cards"]
     for c in numeric:
         if c in df.columns:
             df[c] = pd.to_numeric(df[c], errors="coerce").fillna(0)
-    return boot, df, pd.DataFrame(fixtures), teams
+    fx = pd.DataFrame(fixtures)
+    done = fx[fx["finished"].fillna(False)]
+    played = pd.concat([done["team_h"], done["team_a"]]).value_counts()
+    df["team_games"] = df["team"].map(played).fillna(0)
+    return boot, df, fx, teams
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def load_manager(team_id, last_gw):
+    """Public manager data: profile, chip history and last submitted squad."""
+    entry = get_json(f"entry/{team_id}/")
+    history = get_json(f"entry/{team_id}/history/")
+    picks = get_json(f"entry/{team_id}/event/{last_gw}/picks/")
+    if picks.get("active_chip") == "freehit" and last_gw > 1:
+        picks = get_json(f"entry/{team_id}/event/{last_gw - 1}/picks/")
+    return entry, history, picks
 
 
 def current_and_next(events):
@@ -53,50 +68,59 @@ def fixture_factor(fdr, is_home):
     return base * (1.04 if is_home else 0.96)
 
 
-def rotation_risk(row):
-    mins = float(row.get("minutes", 0) or 0)
-    ppg = float(row.get("points_per_game", 0) or 0)
+def start_probability(row):
+    """Share of team matches started, lightly shrunk towards 50% for small samples."""
+    games = float(row.get("team_games", 0) or 0)
+    starts = float(row.get("starts", 0) or 0)
+    return float(np.clip((starts + 1) / (games + 2), 0.02, 0.98))
+
+
+def play_chance(row, is_next):
     chance = row.get("chance_of_playing_next_round")
     status = str(row.get("status", "a"))
-    # Season minutes are a proxy for manager trust, not a direct start probability.
-    mins_score = min(mins / 1500, 1.0)
-    risk = 62 - mins_score * 42
     if chance is not None and not pd.isna(chance):
-        risk += (100 - float(chance)) * 0.75
-    if status in ["i", "s", "u"]: risk += 35
-    elif status == "d": risk += 18
-    if mins < 450: risk += 12
-    if ppg == 0 and mins > 0: risk += 4
-    return float(np.clip(risk, 3, 97))
+        value = float(chance) / 100
+    else:
+        value = {"a": 1.0, "d": 0.75}.get(status, 0.0)
+    # The FPL "chance" only describes the next round; doubts usually ease later.
+    if not is_next and status == "d":
+        value = max(value, 0.75)
+    return value
+
+
+def rotation_risk(row):
+    return float(np.clip(100 * (1 - start_probability(row) * play_chance(row, True)), 0, 100))
 
 
 def player_projection(row, fixtures, horizon):
     fs = upcoming_for_team(fixtures, int(row["team"]), horizon)
     if fs.empty:
         return 0.0, 0, "No scheduled fixture"
-    mins = max(float(row.get("minutes", 0) or 0), 1)
-    xgi = float(row.get("expected_goal_involvements", 0) or 0)
-    xgi90 = xgi / mins * 90
+    mins = float(row.get("minutes", 0) or 0)
+    pos = row.get("position")
+    per90 = 90 / max(mins, 270)  # floor stops tiny samples from exploding
+    goal_pts = {"GKP": 10, "DEF": 6, "MID": 5, "FWD": 4}.get(pos, 4)
+    cs_pts = {"GKP": 4, "DEF": 4, "MID": 1}.get(pos, 0)
+    attack = (float(row.get("expected_goals", 0) or 0) * goal_pts
+              + float(row.get("expected_assists", 0) or 0) * 3) * per90
+    defence = min(float(row.get("clean_sheets", 0) or 0) * per90, 0.6) * cs_pts
+    extras = float(row.get("bonus", 0) or 0) * per90
+    if pos == "GKP":
+        extras += float(row.get("saves", 0) or 0) * per90 / 3
     ppg = float(row.get("points_per_game", 0) or 0)
-    # Baseline appearance/role value plus attacking contribution proxy.
-    role = min(float(row.get("minutes", 0) or 0) / max(1, float(row.get("starts", 0) or 0) * 90), 1.0) if float(row.get("starts", 0) or 0) > 0 else 0.55
-    role = float(np.clip(role, 0.25, 1.0))
-    chance = row.get("chance_of_playing_next_round")
-    availability = (float(chance) / 100) if chance is not None and not pd.isna(chance) else (0.45 if row.get("status") in ["i", "s", "u"] else 0.82 if row.get("status") == "d" else 1.0)
-    rotation = max(0.25, 1 - rotation_risk(row) / 125)
-    position = row.get("position")
-    attacking_weight = {"GKP": 2.0, "DEF": 3.0, "MID": 3.4, "FWD": 3.5}.get(position, 3.2)
-    per_fixture_base = max(1.0, ppg * 0.72) * role
-    per_fixture_attack = xgi90 * attacking_weight * 0.42
-    total = 0.0
-    details = []
+    # Blend the component estimate with actual scoring history.
+    when_starting = 0.6 * (2 + attack + defence + extras) + 0.4 * ppg
+    p_start = start_probability(row)
+    total, details = 0.0, []
     for _, fx in fs.iterrows():
         home = int(fx["team_h"]) == int(row["team"])
         fdr = fx["team_h_difficulty"] if home else fx["team_a_difficulty"]
-        factor = fixture_factor(fdr, home)
-        total += (per_fixture_base + per_fixture_attack) * factor * availability * rotation
-        opp_id = int(fx["team_a"] if home else fx["team_h"])
-        details.append(f"{'H' if home else 'A'} vs {opp_id} (FDR {int(fdr)})")
+        avail = play_chance(row, int(fx["event"]) == next_gw)
+        # Non-starters get a small cameo allowance.
+        cameo = (1 - p_start) * (0.35 if mins > 0 else 0.0)
+        total += (p_start * when_starting + cameo) * fixture_factor(fdr, home) * avail
+        opp = teams.get(int(fx["team_a"] if home else fx["team_h"]), "?")
+        details.append(f"GW{int(fx['event'])} {'H' if home else 'A'} {opp} ({int(fdr)})")
     return total, len(fs), "; ".join(details)
 
 try:
@@ -132,6 +156,29 @@ c4.metric("Last API fetch", datetime.now(timezone.utc).strftime("%H:%M UTC"))
 st.caption("Projection, rotation and strategy outputs are heuristic decision-support estimates, not official FPL predictions or guaranteed outcomes.")
 if st.button("↻ Refresh data now"):
     st.cache_data.clear(); st.rerun()
+
+with st.sidebar:
+    st.header("My team")
+    saved_id = st.query_params.get("team", "")
+    team_id = st.text_input("FPL Team ID", value=saved_id, help="The number in fantasy.premierleague.com/entry/<ID>/").strip()
+    st.caption("Bookmark this page after entering it: your settings are kept in the URL.")
+    if st.button("Reset my settings"):
+        st.query_params.clear(); st.rerun()
+
+manager, squad_ids, bank, used_history = None, [], None, []
+if team_id.isdigit():
+    st.query_params["team"] = team_id
+    last_gw = int(current["id"]) if current else 1
+    try:
+        manager, history, picks = load_manager(int(team_id), last_gw)
+        squad_ids = [p["element"] for p in picks.get("picks", [])]
+        bank = picks.get("entry_history", {}).get("bank", 0) / 10
+        used_history = history.get("chips", [])
+        st.sidebar.success(f"{manager.get('name', 'Team')} · bank £{bank:.1f}m")
+    except Exception:
+        st.sidebar.error("Could not load that Team ID. Check the number and try again.")
+elif team_id:
+    st.sidebar.error("Team ID must be a number.")
 
 # Shared horizon selector used by all forward-looking models.
 with st.expander("Model settings", expanded=False):
@@ -192,16 +239,16 @@ with tabs[0]:
     st.caption(f"{len(x)} players match your filters.")
     cols = ["web_name","team_name","position","price","total_points","xpts_model","rotation_risk","points_per_game","form","selected_pct","minutes","goals_scored","assists","expected_goals","expected_assists","bonus","status"]
     display = x[[z for z in cols if z in x.columns]].rename(columns={"web_name":"Player","team_name":"Club","position":"Pos","price":"Price (£m)","total_points":"Pts","xpts_model":"Model xPts","rotation_risk":"Rotation risk %","points_per_game":"Pts/Match","form":"Form","selected_pct":"Own %","minutes":"Minutes","goals_scored":"Goals","assists":"Assists","expected_goals":"xG","expected_assists":"xA","bonus":"Bonus","status":"Status"})
-    st.dataframe(display, use_container_width=True, hide_index=True)
+    st.dataframe(display, width="stretch", hide_index=True)
     st.download_button("Download filtered players (CSV)", display.to_csv(index=False).encode("utf-8"), "fpl_players_filtered.csv", "text/csv")
 
 with tabs[1]:
     st.subheader("Expected Points Model")
-    st.info("Model xPts estimates points over the selected horizon using season points-per-match, xGI per 90, minutes-based role proxy, FPL availability status, rotation-risk proxy and official fixture difficulty.")
+    st.info("Model xPts over the selected horizon. See Data & Methodology for the formula.")
     topn = st.slider("Players to display", 10, 50, 25, key="xp_topn")
     p = players[(players["fixtures_model"] > 0) & (players["status"].isin(["a","d"]))].sort_values("xpts_model", ascending=False).head(topn)
     out = p[["web_name","team_name","position","price","xpts_model","fixtures_model","rotation_risk","fixture_summary"]].rename(columns={"web_name":"Player","team_name":"Club","position":"Pos","price":"Price (£m)","xpts_model":"Model xPts","fixtures_model":"Fixtures","rotation_risk":"Rotation risk %","fixture_summary":"Fixture details"})
-    st.dataframe(out, use_container_width=True, hide_index=True)
+    st.dataframe(out, width="stretch", hide_index=True)
     st.download_button("Export xPts shortlist", out.to_csv(index=False).encode(), "fpl_expected_points.csv", "text/csv")
 
 with tabs[2]:
@@ -225,19 +272,25 @@ with tabs[2]:
     rout["Chance to play %"] = rout["Chance to play %"].apply(
         lambda value: "Not stated" if pd.isna(value) else f"{float(value):.0f}%"
     )
-    st.dataframe(rout, use_container_width=True, hide_index=True)
+    st.dataframe(rout, width="stretch", hide_index=True)
 
 with tabs[3]:
     st.subheader("Transfer Optimiser — single-transfer shortlist")
-    st.warning("This is a one-player replacement shortlist, not a full 15-player squad optimiser. It does not yet enforce formation, club quota, bank value or selling-price rules.")
+    st.warning("One-player shortlist. With a Team ID it uses your squad, bank and the 3-per-club limit. Your true selling price is private, so check the budget.")
     t1,t2,t3 = st.columns(3)
-    out_name = t1.selectbox("Player to sell", players.sort_values("total_points").web_name.tolist(), index=0)
+    pool = players[players.id.isin(squad_ids)] if squad_ids else players
+    names = {r.id: f"{r.web_name} ({r.team_name}, £{r.price:.1f}m)" for r in pool.itertuples()}
+    out_id = t1.selectbox("Player to sell", list(names), format_func=names.get)
     horizon_gws = max(1, horizon[1]-horizon[0]+1)
-    budget = t2.number_input("Available budget after sale (£m)", min_value=0.0, max_value=20.0, value=6.0, step=0.1)
+    sold = players[players.id == out_id].iloc[0]
+    default_budget = float(np.clip(sold.price + (bank or 0), 0, 20))
+    budget = t2.number_input("Available budget after sale (£m)", 0.0, 20.0, round(default_budget, 1), 0.1, key=f"budget_{out_id}")
     pos_lock = t3.checkbox("Keep same position", value=True)
-    sold = players[players.web_name == out_name].iloc[0]
-    candidates = players[(players.price <= budget) & (players.web_name != out_name) & (players.status.isin(["a","d"]))].copy()
+    candidates = players[(players.price <= budget) & (players.id != out_id) & (~players.id.isin(squad_ids)) & (players.status.isin(["a","d"]))].copy()
     if pos_lock: candidates = candidates[candidates.element_type == sold.element_type]
+    if squad_ids:
+        counts = players[players.id.isin(squad_ids) & (players.id != out_id)].team.value_counts()
+        candidates = candidates[~candidates.team.isin(counts[counts >= 3].index)]
     # Divide element-wise: candidates["fixtures_model"] is a pandas Series.
     # Using Python max() on a Series raises an ambiguous-truth ValueError.
     candidates["xPts per GW"] = candidates["xpts_model"] / candidates["fixtures_model"].clip(lower=1)
@@ -246,22 +299,27 @@ with tabs[3]:
     candidates = candidates.sort_values("Net xPts gain", ascending=False).head(20)
     st.caption(f"Replacement horizon: GW{horizon[0]}–GW{horizon[1]}. Selected outgoing player model xPts: {sold_xp:.2f}.")
     tout = candidates[["web_name","team_name","position","price","xpts_model","xPts per GW","rotation_risk","Net xPts gain","selected_pct"]].rename(columns={"web_name":"Buy candidate","team_name":"Club","position":"Pos","price":"Price (£m)","xpts_model":"Model xPts (horizon)","rotation_risk":"Rotation risk %","selected_pct":"Ownership %"})
-    st.dataframe(tout, use_container_width=True, hide_index=True)
+    st.dataframe(tout, width="stretch", hide_index=True)
     st.caption("Use the shortlist as a starting point. Consider free transfers, hits, team structure, price changes and confirmed team news before committing.")
 
 with tabs[4]:
     st.subheader("Captaincy Model")
-    cap = players[(players["fixtures_model"] > 0) & (players["status"].isin(["a","d"]))].copy()
+    st.caption(f"Ranks projections for GW{next_gw} only." + (" Limited to your squad." if squad_ids else ""))
+    cap = players[players["status"].isin(["a","d"])].copy()
+    if squad_ids: cap = cap[cap.id.isin(squad_ids)]
+    res = [player_projection(r, fixtures, (next_gw, next_gw)) for _, r in cap.iterrows()]
+    cap["xpts_model"] = [r[0] for r in res]
+    cap["fixture_summary"] = [r[2] for r in res]
     cap["Captain xPts"] = cap["xpts_model"] * 2
     cap = cap.sort_values("xpts_model", ascending=False).head(20)
     cout = cap[["web_name","team_name","position","price","xpts_model","Captain xPts","rotation_risk","fixture_summary"]].rename(columns={"web_name":"Player","team_name":"Club","position":"Pos","price":"Price (£m)","xpts_model":"Model xPts","rotation_risk":"Rotation risk %","fixture_summary":"Fixtures"})
-    st.dataframe(cout, use_container_width=True, hide_index=True)
+    st.dataframe(cout, width="stretch", hide_index=True)
     st.caption("Captain xPts is simply twice the model projection. Vice-captain choice should account for start probability and kickoff timing.")
 
 with tabs[5]:
     st.subheader("Fixture Difficulty Planner")
     st.caption("Official FPL fixture difficulty ratings (FDR); lower average FDR indicates an easier run. This is not an opponent-adjusted player projection.")
-    st.dataframe(fixture_summary, use_container_width=True, hide_index=True)
+    st.dataframe(fixture_summary, width="stretch", hide_index=True)
     st.download_button("Export fixture difficulty", fixture_summary.to_csv(index=False).encode(), "fpl_fixture_difficulty.csv", "text/csv")
 
 with tabs[6]:
@@ -305,55 +363,46 @@ with tabs[6]:
             row["API windows"] = ", ".join(row["API windows"]) or "Not supplied by API"
             row["Uses per window"] = ", ".join(row["Uses per window"]) or "Not supplied"
 
-        chip_state_key = "fpl_chip_availability_v2"
         api_chip_names = [r["Chip"] for r in chip_rows]
-        if chip_state_key not in st.session_state:
-            st.session_state[chip_state_key] = pd.DataFrame([
-                {"Chip": r["Chip"], "Availability": "Available", "API windows": r["API windows"]}
-                for r in chip_rows
-            ])
+        raw_by_label = {chip_labels.get(str(c.get("name")).lower(), str(c.get("name")).replace("_", " ").title()): str(c.get("name")) for c in api_chips}
+
+        def window_for(raw):
+            return next((c for c in api_chips if c.get("name") == raw and c.get("start_event", 1) <= next_gw <= c.get("stop_event", 38)), None)
+
+        saved_used = st.query_params.get_all("used")
+        status = {}
+        for label in api_chip_names:
+            raw = raw_by_label[label]
+            window = window_for(raw)
+            if window is None:
+                status[label] = "Unavailable"
+            elif manager:
+                n = sum(1 for u in used_history if u["name"] == raw and window["start_event"] <= u["event"] <= window["stop_event"])
+                status[label] = "Used" if n >= window.get("number", 1) else "Available"
+            else:
+                key = f"{raw}-{window['start_event']}"
+                ticked = st.checkbox(f"I have used {label} in the current window", value=key in saved_used, key=key)
+                status[label] = "Used" if ticked else "Available"
+        if not manager:
+            keys = [f"{raw_by_label[l]}-{window_for(raw_by_label[l])['start_event']}" for l in api_chip_names if status[l] == "Used"]
+            if keys != saved_used:
+                st.query_params["used"] = keys
         else:
-            saved = st.session_state[chip_state_key].copy()
-            saved_map = saved.set_index("Chip").to_dict("index") if not saved.empty else {}
-            merged = []
-            for r in chip_rows:
-                prior = saved_map.get(r["Chip"], {})
-                merged.append({
-                    "Chip": r["Chip"],
-                    "Availability": prior.get("Availability", "Available"),
-                    "API windows": r["API windows"],
-                })
-            st.session_state[chip_state_key] = pd.DataFrame(merged)
-
-        st.markdown("**Set your personal chip status**")
-        st.caption("Choose Available, Used, or Unavailable for each chip. These settings are manual and are not synchronised with your FPL account.")
-        edited_chips = st.data_editor(
-            st.session_state[chip_state_key],
-            hide_index=True,
-            use_container_width=True,
-            disabled=["Chip", "API windows"],
-            column_config={
-                "Chip": st.column_config.TextColumn("Chip"),
-                "Availability": st.column_config.SelectboxColumn(
-                    "Availability",
-                    options=["Available", "Used", "Unavailable"],
-                    required=True,
-                ),
-                "API windows": st.column_config.TextColumn("API gameweek window(s)"),
-            },
-            key="chip_availability_editor_v2",
-        )
-        st.session_state[chip_state_key] = edited_chips.copy()
-
+            st.caption("Status read from your public FPL chip history. A chip activated for an upcoming deadline shows only after that deadline.")
+        st.dataframe(pd.DataFrame([{"Chip": r["Chip"], f"Status (GW{next_gw})": status[r["Chip"]], "API windows": r["API windows"]} for r in chip_rows]), width="stretch", hide_index=True)
         selected_chip = st.selectbox("Chip to assess", api_chip_names)
-        selected_status = edited_chips.loc[
-            edited_chips["Chip"] == selected_chip, "Availability"
-        ].iloc[0]
+        selected_status = status[selected_chip]
         selected_windows = next(r["API windows"] for r in chip_rows if r["Chip"] == selected_chip)
-
-        st.caption(f"Current gameweek: GW{gw_now} · API window(s) for {selected_chip}: {selected_windows}")
+        st.caption(f"Next gameweek: GW{next_gw} · API window(s) for {selected_chip}: {selected_windows}")
+        if squad_ids:
+            mine = players[players.id.isin(squad_ids)]
+            vals = [player_projection(r, fixtures, (next_gw, next_gw))[0] for _, r in mine.iterrows()]
+            bench = sum(sorted(vals)[:4])
+            m1, m2 = st.columns(2)
+            m1.metric("Lowest 4 squad projections (Bench Boost proxy)", f"{bench:.1f}")
+            m2.metric("Best squad projection (Triple Captain extra)", f"{max(vals, default=0):.1f}")
         if selected_status != "Available":
-            st.info(f"{selected_chip} is marked **{selected_status.lower()}** by you. The planner will not generate a usage signal.")
+            st.info(f"{selected_chip} is **{selected_status.lower()}**. The planner will not generate a usage signal.")
         else:
             event_fixtures = fixtures[
                 (fixtures.event.notna())
@@ -373,7 +422,7 @@ with tabs[6]:
                     "Teams with no fixture": int(max(0, 20 - team_counts.gt(0).sum())),
                 })
             chip_df = pd.DataFrame(team_games)
-            st.dataframe(chip_df, use_container_width=True, hide_index=True)
+            st.dataframe(chip_df, width="stretch", hide_index=True)
             doubles = int(chip_df["Teams with 2+ fixtures"].max()) if not chip_df.empty else 0
             blanks = int(chip_df["Teams with no fixture"].max()) if not chip_df.empty else 0
 
@@ -381,14 +430,14 @@ with tabs[6]:
                 st.write("**Planning signal:** Prioritise a confirmed double gameweek, strong single-GW xPts and reliable expected minutes.")
                 st.metric("Maximum teams with 2+ fixtures in horizon", doubles)
             elif selected_chip == "Bench Boost":
-                st.write("**Planning signal:** Prefer a gameweek when all 15 squad players have fixtures and reliable expected minutes. Squad-specific bench points are not available until you enter/import your squad.")
+                st.write("**Planning signal:** Prefer a gameweek when all 15 squad players have fixtures and reliable expected minutes. Enter your Team ID to see squad-specific numbers.")
                 st.metric("Maximum teams without a fixture in any GW", blanks)
             elif selected_chip == "Free Hit":
                 st.write("**Planning signal:** Assess blank-gameweek coverage and the value of a one-week squad restructure.")
                 st.metric("Maximum teams without a fixture in any GW", blanks)
             elif selected_chip == "Wildcard":
                 st.write("**Planning signal:** Assess long-term squad structure, fixture swings and the number of transfers required. This planner does not yet calculate a full wildcard-versus-save value.")
-            st.caption("The public FPL API supplies chip names, usage windows and rules metadata, but not whether you personally have used a chip. Your manual status selection controls this planner.")
+            st.caption("The public FPL API supplies chip names, usage windows and rules metadata, but not whether you personally have used a chip.")
 
 with tabs[7]:
     st.subheader("Data provenance & model methodology")
@@ -400,12 +449,12 @@ with tabs[7]:
 - Refresh cache: 15 minutes, with manual refresh.
 
 **Model definitions**
-- **Expected points:** heuristic projection using points-per-match, xGI per 90, position weights, minutes-based role proxy, FPL availability, rotation proxy and fixture-difficulty multiplier.
-- **Rotation risk:** heuristic risk score based on season minutes, starts, availability and FPL status. It is not a calibrated probability of benching.
+- **Expected points:** start probability x (60% FPL scoring components from xG, xA, clean sheets, bonus and saves + 40% points-per-match), adjusted for fixture difficulty and availability. Not yet back-tested.
+- **Rotation risk:** 100 minus (share of team matches started x availability). A proxy, not a calibrated probability.
 - **Transfer optimiser:** ranks affordable single-player replacements against the selected outgoing player's projected points over the same horizon. It does not optimise a complete squad.
-- **Captaincy:** doubles the model xPts for captain scoring; it does not model captaincy-specific variance.
+- **Captaincy:** next gameweek projection, doubled.
 - **Fixture difficulty:** aggregates official FPL FDR across the selected horizon.
-- **Chip strategy:** chip names, usage windows and per-window limits are read dynamically from `bootstrap-static/`; personal chip availability is manually set by the user because the public API does not expose the manager's remaining-chip state. Planning signals use scheduled fixture counts and are not yet squad-specific.
+- **Chip strategy:** windows come from the API. Used chips come from your public history (with a Team ID) or your own ticks saved in the URL.
 
 **Limitations**
 - No player-level recent-history endpoint is queried for every player; recent starts and substitution trends are not yet incorporated.
