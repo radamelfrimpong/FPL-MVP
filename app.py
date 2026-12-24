@@ -217,6 +217,14 @@ with tabs[2]:
     if pos_filter != "All": rr = rr[rr.position == pos_filter]
     rr = rr.sort_values("rotation_risk", ascending=False)
     rout = rr[["web_name","team_name","position","price","rotation_risk","minutes","starts","chance_of_playing_next_round","status","points_per_game"]].rename(columns={"web_name":"Player","team_name":"Club","position":"Pos","price":"Price (£m)","rotation_risk":"Risk score %","minutes":"Minutes","starts":"Starts","chance_of_playing_next_round":"Chance to play %","status":"FPL status","points_per_game":"Pts/Match"})
+    status_labels = {
+        "a": "Available", "d": "Doubtful", "i": "Injured",
+        "s": "Suspended", "u": "Unavailable", "n": "Not available"
+    }
+    rout["FPL status"] = rout["FPL status"].map(status_labels).fillna("Unknown")
+    rout["Chance to play %"] = rout["Chance to play %"].apply(
+        lambda value: "Not stated" if pd.isna(value) else f"{float(value):.0f}%"
+    )
     st.dataframe(rout, use_container_width=True, hide_index=True)
 
 with tabs[3]:
@@ -230,12 +238,14 @@ with tabs[3]:
     sold = players[players.web_name == out_name].iloc[0]
     candidates = players[(players.price <= budget) & (players.web_name != out_name) & (players.status.isin(["a","d"]))].copy()
     if pos_lock: candidates = candidates[candidates.element_type == sold.element_type]
-    candidates["xPts per GW"] = candidates["xpts_model"] / max(1, candidates["fixtures_model"])
+    # Divide element-wise: candidates["fixtures_model"] is a pandas Series.
+    # Using Python max() on a Series raises an ambiguous-truth ValueError.
+    candidates["xPts per GW"] = candidates["xpts_model"] / candidates["fixtures_model"].clip(lower=1)
     sold_xp, sold_n, _ = player_projection(sold, fixtures, horizon)
     candidates["Net xPts gain"] = candidates["xpts_model"] - sold_xp
     candidates = candidates.sort_values("Net xPts gain", ascending=False).head(20)
     st.caption(f"Replacement horizon: GW{horizon[0]}–GW{horizon[1]}. Selected outgoing player model xPts: {sold_xp:.2f}.")
-    tout = candidates[["web_name","team_name","position","price","xpts_model","rotation_risk","Net xPts gain","selected_pct"]].rename(columns={"web_name":"Buy candidate","team_name":"Club","position":"Pos","price":"Price (£m)","xpts_model":"Model xPts","rotation_risk":"Rotation risk %","selected_pct":"Ownership %"})
+    tout = candidates[["web_name","team_name","position","price","xpts_model","xPts per GW","rotation_risk","Net xPts gain","selected_pct"]].rename(columns={"web_name":"Buy candidate","team_name":"Club","position":"Pos","price":"Price (£m)","xpts_model":"Model xPts (horizon)","rotation_risk":"Rotation risk %","selected_pct":"Ownership %"})
     st.dataframe(tout, use_container_width=True, hide_index=True)
     st.caption("Use the shortlist as a starting point. Consider free transfers, hits, team structure, price changes and confirmed team news before committing.")
 
