@@ -1,13 +1,20 @@
-# FPL Analytics Advanced v2
+# ⚽ FPL Analytics Dashboard
 
-## What's new
-- Chip names, playable windows (`start_event` / `stop_event`) and per-window use limits are read dynamically from the FPL `bootstrap-static/` API response.
-- Users can manually mark each chip as `Available`, `Used`, or `Unavailable`.
-- The selected status controls whether the chip planner displays a planning signal.
-- Existing Advanced MVP modules and the Transfer Optimiser pandas fix are retained.
+A Streamlit app for Fantasy Premier League decisions, using the official FPL API.
 
-## Important limitation
-The public FPL API provides season chip definitions/windows but does not provide the logged-in manager's personal remaining-chip state. The status editor is therefore a manual user override, not an account sync. It is held in the current Streamlit session and may need to be set again in a new session.
+**Live demo:** https://fpl-mvp-fujbeqcvwappsnvzhwerncz.streamlit.app/
 
-## Deploy
-Replace the repository's `app.py` with this version and commit to `main`. `requirements.txt` is unchanged in substance. Streamlit Cloud redeploys after the commit.
+## Features
+- Player screener with filters and CSV export
+- Expected points model
+- Rotation risk monitor
+- Single-transfer shortlist
+- Captaincy, fixture difficulty and chip strategy
+
+## Run locally
+    pip install -r requirements.txt
+    streamlit run app.py
+
+## Limitations
+Projections are heuristic estimates, not official FPL predictions.
+Chip status must be set manually.
