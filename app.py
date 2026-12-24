@@ -35,6 +35,7 @@ def load_data():
     done = fx[fx["finished"].fillna(False)]
     played = pd.concat([done["team_h"], done["team_a"]]).value_counts()
     df["team_games"] = df["team"].map(played).fillna(0)
+    boot["_fetched"] = datetime.now(timezone.utc)
     return boot, df, fx, teams
 
 
@@ -132,10 +133,15 @@ except Exception as e:
 
 st.markdown("""
 <style>
-.stApp {background:#0b1220;color:#e8eef8}
 [data-testid="stMetric"] {background:#131f33;padding:14px;border-radius:12px}
-[data-testid="stSidebar"] {background:#101a2b}
 div[data-testid="stDataFrame"] {border:1px solid #263751;border-radius:10px}
+@media (max-width: 640px) {
+  h1 {font-size:1.7rem !important}
+  .st-key-summary [data-testid="stHorizontalBlock"] {flex-direction:row;flex-wrap:wrap;gap:.5rem}
+  .st-key-summary [data-testid="stColumn"] {min-width:calc(50% - .5rem) !important;flex:1 1 calc(50% - .5rem) !important}
+  [data-testid="stMetric"] {padding:8px 10px}
+  [data-testid="stMetricValue"] {font-size:1.25rem}
+}
 </style>
 """, unsafe_allow_html=True)
 
@@ -148,12 +154,13 @@ gw_now = int(active_event["id"]) if active_event else 1
 max_gw = max([int(e["id"]) for e in events] or [38])
 next_gw = int(nxt["id"]) if nxt else min(gw_now + 1, max_gw)
 
-c1,c2,c3,c4 = st.columns(4)
+c1,c2,c3,c4 = st.container(key="summary").columns(4)
 c1.metric("Players", f"{len(players):,}")
 c2.metric("Teams", f"{players.team_name.nunique()}")
 c3.metric("Gameweek", active_event["name"] if active_event else "—")
-c4.metric("Last API fetch", datetime.now(timezone.utc).strftime("%H:%M UTC"))
+c4.metric("Last API fetch", boot["_fetched"].strftime("%H:%M UTC"))
 st.caption("Projection, rotation and strategy outputs are heuristic decision-support estimates, not official FPL predictions or guaranteed outcomes.")
+st.caption("📱 On a phone, tap » (top left) for your Team ID and the GW snapshot.")
 if st.button("↻ Refresh data now"):
     st.cache_data.clear(); st.rerun()
 
@@ -163,9 +170,11 @@ with st.sidebar:
     team_id = st.text_input("FPL Team ID", value=saved_id, help="The number in fantasy.premierleague.com/entry/<ID>/").strip()
     st.caption("Bookmark this page after entering it: your settings are kept in the URL.")
     if st.button("Reset my settings"):
-        st.query_params.clear(); st.rerun()
+        st.query_params.clear(); st.session_state.clear(); st.rerun()
 
 manager, squad_ids, bank, used_history = None, [], None, []
+if not team_id and "team" in st.query_params:
+    del st.query_params["team"]
 if team_id.isdigit():
     st.query_params["team"] = team_id
     last_gw = int(current["id"]) if current else 1
@@ -211,6 +220,18 @@ for tid, tname in teams.items():
     team_fixture_rows.append({"Club":tname,"Fixtures":len(fs),"Avg FDR":round(float(np.mean(fdrs)),2) if fdrs else np.nan,"Fixture run":" · ".join(labels) if labels else "No fixture"})
 fixture_summary = pd.DataFrame(team_fixture_rows).sort_values(["Avg FDR","Fixtures"], ascending=[True,False], na_position="last")
 
+with st.sidebar:
+    st.header(f"Snapshot GW{next_gw}")
+    taken = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    snap = players[["id","web_name","team_name","position","price"]].copy()
+    snap["xpts"] = [round(player_projection(r, fixtures, (next_gw, next_gw))[0], 2) for _, r in players.iterrows()]
+    snap["rotation_risk"] = players["rotation_risk"].round(1)
+    snap["in_my_squad"] = players["id"].isin(squad_ids)
+    snap.insert(0, "gw", next_gw)
+    snap["taken_at"] = taken
+    st.download_button("Download snapshot (CSV)", snap.sort_values("xpts", ascending=False).to_csv(index=False).encode(), f"fpl_snapshot_gw{next_gw}.csv", "text/csv")
+    st.caption("Save before the deadline, then compare with actual points.")
+
 # Tabs
 tabs = st.tabs(["Player Screener", "Expected Points", "Rotation Risk", "Transfer Optimiser", "Captaincy", "Fixture Difficulty", "Chip Strategy", "Data & Methodology"])
 
@@ -221,7 +242,7 @@ with tabs[0]:
     pos = a.selectbox("Position", positions)
     clubs = ["All"] + sorted(players.team_name.dropna().unique().tolist())
     club = b.selectbox("Club", clubs)
-    min_price,max_price = c.slider("Price range (£m)", 3.5, 20.0, (4.0, 15.0), 0.1)
+    min_price,max_price = c.slider("Price range (£m)", 3.0, float(max(20.0, players.price.max())), (3.0, float(max(20.0, players.price.max()))), 0.1)
     availability = d.selectbox("Availability", ["All","Available","Injured / unavailable","Doubtful"])
     q = st.text_input("Search player", placeholder="Player name…")
     sort_options = {"Total points":"total_points","Model xPts":"xpts_model","Rotation risk":"rotation_risk","Form":"form","Price":"price","Ownership":"selected_pct","xG":"expected_goals","xA":"expected_assists","Minutes":"minutes","Points per match":"points_per_game","ICT":"ict_index"}
@@ -231,7 +252,7 @@ with tabs[0]:
     if pos != "All": x = x[x.position == pos]
     if club != "All": x = x[x.team_name == club]
     x = x[x.price.between(min_price,max_price)]
-    if q: x = x[x.web_name.str.contains(q, case=False, na=False) | x.first_name.str.contains(q, case=False, na=False) | x.second_name.str.contains(q, case=False, na=False)]
+    if q: x = x[x.web_name.str.contains(q, case=False, na=False, regex=False) | x.first_name.str.contains(q, case=False, na=False, regex=False) | x.second_name.str.contains(q, case=False, na=False, regex=False)]
     if availability == "Available": x = x[x.status == "a"]
     elif availability == "Injured / unavailable": x = x[x.status.isin(["i","s","u"])]
     elif availability == "Doubtful": x = x[x.status == "d"]
@@ -464,4 +485,4 @@ with tabs[7]:
 """)
     st.write("API status: Loaded successfully")
     st.write("Season:", boot.get("game_settings",{}).get("season","Not supplied"))
-    st.write("Last fetched (UTC):", datetime.now(timezone.utc).isoformat(timespec="seconds"))
+    st.write("Last fetched (UTC):", boot["_fetched"].isoformat(timespec="seconds"))
