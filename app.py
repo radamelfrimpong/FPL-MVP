@@ -266,36 +266,129 @@ with tabs[5]:
 
 with tabs[6]:
     st.subheader("Chip Strategy Planner")
-    st.write("This is a planning aid based on the selected fixture horizon, not an automatic chip recommendation. Confirm the season's chip rules and remaining chips in your FPL account.")
-    chip = st.selectbox("Chip to assess", ["Wildcard","Free Hit","Bench Boost","Triple Captain"])
-    available = st.checkbox("I still have this chip available", value=True)
-    if not available:
-        st.info("Chip marked unavailable. No recommendation generated.")
+    st.write(
+        "Chip rules and playable gameweek windows are read dynamically from the current FPL API. "
+        "Because the public API does not expose your personal remaining-chip state, set each chip's "
+        "availability below."
+    )
+
+    chip_labels = {
+        "wildcard": "Wildcard",
+        "freehit": "Free Hit",
+        "bboost": "Bench Boost",
+        "3xc": "Triple Captain",
+    }
+    api_chips = boot.get("chips", [])
+    chip_rows = []
+    for api_chip in api_chips:
+        raw_name = str(api_chip.get("name", "")).lower()
+        label = chip_labels.get(raw_name, raw_name.replace("_", " ").title())
+        start_event = api_chip.get("start_event")
+        stop_event = api_chip.get("stop_event")
+        number = api_chip.get("number", 1)
+        existing = next((r for r in chip_rows if r["Chip"] == label), None)
+        if existing is None:
+            chip_rows.append({
+                "Chip": label,
+                "API windows": [],
+                "Uses per window": [],
+            })
+            existing = chip_rows[-1]
+        if start_event is not None and stop_event is not None:
+            existing["API windows"].append(f"GW{int(start_event)}–GW{int(stop_event)}")
+        existing["Uses per window"].append(str(number))
+
+    if not chip_rows:
+        st.warning("The current FPL API response does not contain chip metadata. Chip rules cannot be verified right now.")
     else:
-        event_fixtures = fixtures[(fixtures.event.notna()) & (fixtures.event.between(horizon[0], horizon[1])) & (~fixtures.finished.fillna(False))]
-        gw_counts = event_fixtures.groupby("event").size().rename("Scheduled matches").reset_index()
-        gw_counts["GW"] = gw_counts["event"].astype(int)
-        team_games = []
-        for _, ev in gw_counts.iterrows():
-            gwfx = event_fixtures[event_fixtures.event == ev["event"]]
-            team_counts = pd.concat([gwfx.team_h, gwfx.team_a]).value_counts()
-            team_games.append({"GW":int(ev["GW"]),"Matches":int(ev["Scheduled matches"]),"Teams with 2+ fixtures":int((team_counts>=2).sum()),"Teams with no fixture":int(max(0,20-team_counts.gt(0).sum()))})
-        chip_df = pd.DataFrame(team_games)
-        st.dataframe(chip_df, use_container_width=True, hide_index=True)
-        doubles = int(chip_df["Teams with 2+ fixtures"].max()) if not chip_df.empty else 0
-        blanks = int(chip_df["Teams with no fixture"].max()) if not chip_df.empty else 0
-        if chip == "Triple Captain":
-            st.write("**Planning signal:** Look for a confirmed double gameweek, secure minutes and strong individual xPts. No double-gameweek confirmation is inferred unless the fixture API contains two matches for a club in one GW.")
-            st.metric("Maximum teams with 2+ fixtures in horizon", doubles)
-        elif chip == "Bench Boost":
-            st.write("**Planning signal:** Prefer a gameweek when most of your 15 squad players have fixtures and reliable minutes. The dashboard cannot see your squad yet.")
-            st.metric("Maximum teams without a fixture in any GW", blanks)
-        elif chip == "Free Hit":
-            st.write("**Planning signal:** Consider a blank gameweek or a one-week fixture swing. The dashboard cannot assess your squad coverage yet.")
-            st.metric("Maximum teams without a fixture in any GW", blanks)
+        for row in chip_rows:
+            row["API windows"] = ", ".join(row["API windows"]) or "Not supplied by API"
+            row["Uses per window"] = ", ".join(row["Uses per window"]) or "Not supplied"
+
+        chip_state_key = "fpl_chip_availability_v2"
+        api_chip_names = [r["Chip"] for r in chip_rows]
+        if chip_state_key not in st.session_state:
+            st.session_state[chip_state_key] = pd.DataFrame([
+                {"Chip": r["Chip"], "Availability": "Available", "API windows": r["API windows"]}
+                for r in chip_rows
+            ])
         else:
-            st.write("**Planning signal:** Use when long-term squad structure needs substantial repair or when upcoming fixture runs justify multiple moves. This tool does not model wildcard value against future weeks.")
-        st.caption("Chip advice is intentionally conditional. The app does not know your squad, chip history or exact FPL rules for your account.")
+            saved = st.session_state[chip_state_key].copy()
+            saved_map = saved.set_index("Chip").to_dict("index") if not saved.empty else {}
+            merged = []
+            for r in chip_rows:
+                prior = saved_map.get(r["Chip"], {})
+                merged.append({
+                    "Chip": r["Chip"],
+                    "Availability": prior.get("Availability", "Available"),
+                    "API windows": r["API windows"],
+                })
+            st.session_state[chip_state_key] = pd.DataFrame(merged)
+
+        st.markdown("**Set your personal chip status**")
+        st.caption("Choose Available, Used, or Unavailable for each chip. These settings are manual and are not synchronised with your FPL account.")
+        edited_chips = st.data_editor(
+            st.session_state[chip_state_key],
+            hide_index=True,
+            use_container_width=True,
+            disabled=["Chip", "API windows"],
+            column_config={
+                "Chip": st.column_config.TextColumn("Chip"),
+                "Availability": st.column_config.SelectboxColumn(
+                    "Availability",
+                    options=["Available", "Used", "Unavailable"],
+                    required=True,
+                ),
+                "API windows": st.column_config.TextColumn("API gameweek window(s)"),
+            },
+            key="chip_availability_editor_v2",
+        )
+        st.session_state[chip_state_key] = edited_chips.copy()
+
+        selected_chip = st.selectbox("Chip to assess", api_chip_names)
+        selected_status = edited_chips.loc[
+            edited_chips["Chip"] == selected_chip, "Availability"
+        ].iloc[0]
+        selected_windows = next(r["API windows"] for r in chip_rows if r["Chip"] == selected_chip)
+
+        st.caption(f"Current gameweek: GW{gw_now} · API window(s) for {selected_chip}: {selected_windows}")
+        if selected_status != "Available":
+            st.info(f"{selected_chip} is marked **{selected_status.lower()}** by you. The planner will not generate a usage signal.")
+        else:
+            event_fixtures = fixtures[
+                (fixtures.event.notna())
+                & (fixtures.event.between(horizon[0], horizon[1]))
+                & (~fixtures.finished.fillna(False))
+            ]
+            gw_counts = event_fixtures.groupby("event").size().rename("Scheduled matches").reset_index()
+            gw_counts["GW"] = gw_counts["event"].astype(int)
+            team_games = []
+            for _, ev in gw_counts.iterrows():
+                gwfx = event_fixtures[event_fixtures.event == ev["event"]]
+                team_counts = pd.concat([gwfx.team_h, gwfx.team_a]).value_counts()
+                team_games.append({
+                    "GW": int(ev["GW"]),
+                    "Matches": int(ev["Scheduled matches"]),
+                    "Teams with 2+ fixtures": int((team_counts >= 2).sum()),
+                    "Teams with no fixture": int(max(0, 20 - team_counts.gt(0).sum())),
+                })
+            chip_df = pd.DataFrame(team_games)
+            st.dataframe(chip_df, use_container_width=True, hide_index=True)
+            doubles = int(chip_df["Teams with 2+ fixtures"].max()) if not chip_df.empty else 0
+            blanks = int(chip_df["Teams with no fixture"].max()) if not chip_df.empty else 0
+
+            if selected_chip == "Triple Captain":
+                st.write("**Planning signal:** Prioritise a confirmed double gameweek, strong single-GW xPts and reliable expected minutes.")
+                st.metric("Maximum teams with 2+ fixtures in horizon", doubles)
+            elif selected_chip == "Bench Boost":
+                st.write("**Planning signal:** Prefer a gameweek when all 15 squad players have fixtures and reliable expected minutes. Squad-specific bench points are not available until you enter/import your squad.")
+                st.metric("Maximum teams without a fixture in any GW", blanks)
+            elif selected_chip == "Free Hit":
+                st.write("**Planning signal:** Assess blank-gameweek coverage and the value of a one-week squad restructure.")
+                st.metric("Maximum teams without a fixture in any GW", blanks)
+            elif selected_chip == "Wildcard":
+                st.write("**Planning signal:** Assess long-term squad structure, fixture swings and the number of transfers required. This planner does not yet calculate a full wildcard-versus-save value.")
+            st.caption("The public FPL API supplies chip names, usage windows and rules metadata, but not whether you personally have used a chip. Your manual status selection controls this planner.")
 
 with tabs[7]:
     st.subheader("Data provenance & model methodology")
@@ -312,7 +405,7 @@ with tabs[7]:
 - **Transfer optimiser:** ranks affordable single-player replacements against the selected outgoing player's projected points over the same horizon. It does not optimise a complete squad.
 - **Captaincy:** doubles the model xPts for captain scoring; it does not model captaincy-specific variance.
 - **Fixture difficulty:** aggregates official FPL FDR across the selected horizon.
-- **Chip strategy:** conditional planning signals based on scheduled fixture counts; squad-specific advice requires a squad import and confirmed chip state.
+- **Chip strategy:** chip names, usage windows and per-window limits are read dynamically from `bootstrap-static/`; personal chip availability is manually set by the user because the public API does not expose the manager's remaining-chip state. Planning signals use scheduled fixture counts and are not yet squad-specific.
 
 **Limitations**
 - No player-level recent-history endpoint is queried for every player; recent starts and substitution trends are not yet incorporated.

@@ -1,30 +1,13 @@
-# FPL Analytics — Advanced MVP
+# FPL Analytics Advanced v2
 
-A personal Streamlit dashboard using the public Fantasy Premier League API.
+## What's new
+- Chip names, playable windows (`start_event` / `stop_event`) and per-window use limits are read dynamically from the FPL `bootstrap-static/` API response.
+- Users can manually mark each chip as `Available`, `Used`, or `Unavailable`.
+- The selected status controls whether the chip planner displays a planning signal.
+- Existing Advanced MVP modules and the Transfer Optimiser pandas fix are retained.
 
-## Features
-- Player database and filters
-- Heuristic expected-points projection across a selectable gameweek horizon
-- Rotation-risk proxy based on season minutes, starts and FPL availability
-- Single-transfer replacement shortlist
-- Captaincy ranking based on projected points
-- Fixture difficulty planner using official FPL FDR
-- Conditional chip-planning signals
-- CSV exports, 15-minute cache and manual refresh
-
-## Run locally
-```bash
-python -m venv .venv
-source .venv/bin/activate  # Windows: .venv\Scripts\activate
-pip install -r requirements.txt
-streamlit run app.py
-```
+## Important limitation
+The public FPL API provides season chip definitions/windows but does not provide the logged-in manager's personal remaining-chip state. The status editor is therefore a manual user override, not an account sync. It is held in the current Streamlit session and may need to be set again in a new session.
 
 ## Deploy
-Commit `app.py` and `README.md` to the connected GitHub repository. Streamlit Community Cloud will redeploy automatically after the commit.
-
-## Model caveats
-All model outputs are heuristic decision-support estimates, not official FPL predictions or calibrated probabilities. Expected points use season PPG, xGI/90, position weights, availability, a minutes-based role proxy and official fixture difficulty. Rotation risk is a proxy, not a probability of being benched. Transfer recommendations are single-player shortlists and do not enforce squad formation, club quota, selling price, bank value or free-transfer rules. Chip signals are conditional and are not personalised to the user's squad. Recent player-history trends, injury-news scraping, full squad optimisation, price-change forecasts and live scoring are not implemented.
-
-## Data
-Public endpoints: `bootstrap-static/` and `fixtures/`. Data is cached for 15 minutes. No FPL credentials are required.
+Replace the repository's `app.py` with this version and commit to `main`. `requirements.txt` is unchanged in substance. Streamlit Cloud redeploys after the commit.
