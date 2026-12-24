@@ -1,14 +1,16 @@
-# FPL Analytics MVP
+# FPL Analytics — Advanced MVP
 
-A personal, cloud-deployable Streamlit dashboard using the public Fantasy Premier League API.
+A personal Streamlit dashboard using the public Fantasy Premier League API.
 
 ## Features
-- Full player database with search, position/club/price/availability filters
-- Sorting by points, form, ownership, xG, xA, minutes, ICT
-- Player comparison (up to 4 players)
-- Fixture planner with gameweek range and club filters
-- CSV export of filtered player results
-- 15-minute cache and manual refresh
+- Player database and filters
+- Heuristic expected-points projection across a selectable gameweek horizon
+- Rotation-risk proxy based on season minutes, starts and FPL availability
+- Single-transfer replacement shortlist
+- Captaincy ranking based on projected points
+- Fixture difficulty planner using official FPL FDR
+- Conditional chip-planning signals
+- CSV exports, 15-minute cache and manual refresh
 
 ## Run locally
 ```bash
@@ -18,17 +20,11 @@ pip install -r requirements.txt
 streamlit run app.py
 ```
 
-## Deploy to Streamlit Community Cloud
-1. Create a private GitHub repository and upload `app.py` and `requirements.txt`.
-2. Sign in to Streamlit Community Cloud and connect the repository.
-3. Choose `app.py` as the main file and deploy.
-4. The app fetches public FPL data at runtime; no FPL login or API key is required.
+## Deploy
+Commit `app.py` and `README.md` to the connected GitHub repository. Streamlit Community Cloud will redeploy automatically after the commit.
 
-Do not commit private credentials. This MVP does not require any.
+## Model caveats
+All model outputs are heuristic decision-support estimates, not official FPL predictions or calibrated probabilities. Expected points use season PPG, xGI/90, position weights, availability, a minutes-based role proxy and official fixture difficulty. Rotation risk is a proxy, not a probability of being benched. Transfer recommendations are single-player shortlists and do not enforce squad formation, club quota, selling price, bank value or free-transfer rules. Chip signals are conditional and are not personalised to the user's squad. Recent player-history trends, injury-news scraping, full squad optimisation, price-change forecasts and live scoring are not implemented.
 
-## Data and limitations
-- Source: `https://fantasy.premierleague.com/api/bootstrap-static/` and `/fixtures/`.
-- Refresh cache: 15 minutes, plus manual refresh.
-- No live match scoring, historical price snapshots, expected-points model, rotation model, or personal squad import in this first iteration.
-- The API is public but undocumented and may change. Error handling is included, but endpoint stability is not guaranteed.
-- The timestamp shown is the fetch time, not the source's own last-updated timestamp.
+## Data
+Public endpoints: `bootstrap-static/` and `fixtures/`. Data is cached for 15 minutes. No FPL credentials are required.
